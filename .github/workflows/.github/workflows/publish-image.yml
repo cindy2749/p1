@@ -1,0 +1,94 @@
+# Optional. Install on main as .github/workflows/publish-image.yml.
+# Set IMAGE_PR_AUTHOR only after testing the required rules on main.
+name: Publish reviewed image
+on:
+  workflow_run:
+    workflows: ["Image upload review"]
+    types: [completed]
+
+permissions:
+  contents: write
+  pull-requests: read
+  actions: read
+
+jobs:
+  publish:
+    if: >-
+      vars.IMAGE_PR_AUTHOR != '' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Publish only the exact reviewed upload
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE_PR_AUTHOR: ${{ vars.IMAGE_PR_AUTHOR }}
+        run: |
+          import json, os, re, urllib.request, urllib.error
+
+          def require(condition, reason):
+              if not condition:
+                  raise SystemExit(reason)
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+
+          def api(path, body=None):
+              req = urllib.request.Request(
+                  "https://api.github.com/repos/" + repo + path,
+                  headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                           "Accept": "application/vnd.github+json",
+                           "Content-Type": "application/json"},
+                  method="GET" if body is None else "PUT",
+                  data=None if body is None else json.dumps(body).encode())
+              try:
+                  with urllib.request.build_opener(NoRedirect).open(req, timeout=20) as r:
+                      return json.load(r)
+              except urllib.error.HTTPError as e:
+                  raise SystemExit(f"GitHub HTTP {e.code}. Check rules, permissions and PR freshness.")
+
+          # Never run code from the PR, interpolate its fields into shell, or load its artifacts.
+          repo = os.environ["GITHUB_REPOSITORY"]
+          with open(os.environ["GITHUB_EVENT_PATH"]) as f:
+              run = json.load(f)["workflow_run"]
+          require(run["path"] == ".github/workflows/image-add-only.yml" and
+                  run["event"] == "pull_request" and run["conclusion"] == "success" and
+                  run["head_repository"]["full_name"] == repo, "Untrusted workflow.")
+          require(len(run["pull_requests"]) == 1, "Cannot identify a unique PR.")
+          reviewed = run["pull_requests"][0]
+          head = reviewed["head"]["sha"]
+          base = reviewed["base"]["sha"]
+          route = "/pulls/" + str(int(reviewed["number"]))
+          pr = api(route)
+          require(pr["state"] == "open" and not pr["draft"] and
+                  pr["user"]["login"] == os.environ["IMAGE_PR_AUTHOR"] and
+                  pr["base"]["ref"] == "main" and pr["base"]["repo"]["full_name"] == repo and
+                  pr["head"]["repo"]["full_name"] == repo and
+                  re.fullmatch(r"upload/[A-Za-z0-9_-]{1,100}", pr["head"]["ref"]) and
+                  pr["head"]["sha"] == head and run["head_sha"] == head and
+                  pr["base"]["sha"] == base and pr["changed_files"] == 1,
+                  "Wrong author, branch, revision, or change count.")
+          jobs = api("/actions/runs/" + str(int(run["id"])) + "/jobs")["jobs"]
+          require(len(jobs) == 1 and jobs[0]["name"] == "image-add-only" and
+                  jobs[0]["conclusion"] == "success", "Missing successful check.")
+          files = api(route + "/files?per_page=2")
+          require(len(files) == 1 and files[0]["status"] == "added" and
+                  re.fullmatch(r"[0-9]{4}_[0-9]{2}_[0-9]{2}/[A-Za-z0-9_-]{1,120}\.(jpg|jpeg|png|webp)",
+                               files[0]["filename"]), "Expected one new image path.")
+          rules = api("/rules/branches/main")
+          require(any(r["type"] == "pull_request" for r in rules) and any(
+              r["type"] == "required_status_checks" and
+              r["parameters"].get("strict_required_status_checks_policy") and
+              any(c.get("context") == "image-add-only" and c.get("integration_id") == 15368
+                  for c in r["parameters"]["required_status_checks"]) for r in rules),
+              "Enable the strict main ruleset first.")
+          require(api("/git/ref/heads/main")["object"]["sha"] == base,
+                  "Main moved. Update the upload branch and run review again.")
+          result = api(route + "/merge", {"sha": head, "merge_method": "squash",
+                                           "commit_title": "Publish reviewed image"})
+          require(result.get("merged") is True, "Merge declined.")
+          print("Published at commit", result["sha"])
